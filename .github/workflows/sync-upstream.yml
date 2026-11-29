@@ -3,7 +3,7 @@
 #
 # 同步上游 VIKINGYFY/CloseWRT-CI 到本仓 main。
 #
-# 设计要点：只合上游的文件，本仓自己的东西（custom/、TR3000_hanwckf.yml、
+# 设计要点：只合上游的文件，本仓自己的东西（custom/、TR3000.yml、
 # WRT-CORE-SELF.yml、三个维护工作流）不参与合并，所以永远冲突不到自己头上。
 name: Sync upstream repositories
 
@@ -54,35 +54,39 @@ jobs:
             exit 0
           fi
 
-          # 我们的自用文件在合并时保持本地版本，避免上游同名文件把自用实现顶掉
+          # 本仓自有文件（workflow 全部、custom/、自用脚本）在合并时保持本地版本。
+          # 注意：skip-worktree 对 git merge 无效，冲突时必须显式 checkout --ours，
+          # 且合并后要把 workflow 目录恢复成本地版本，否则会带进上游对 workflow 的
+          # 改动，触发 "GitHub App 无 workflow 权限" 的推送拒绝。
+          BASE_BEFORE_MERGE=$(git rev-parse HEAD)
           OUR_FILES=(
-            ".github/workflows/WRT-CORE-SELF.yml"
-            ".github/workflows/TR3000_hanwckf.yml"
-            ".github/workflows/Delete-All-Workflow-Runs.yml"
-            ".github/workflows/sync-upstream.yml"
-            ".github/workflows/Auto-Clean-Self.yml"
             "Scripts/Clean-Releases.cjs"
             "Scripts/Delete-Workflow-Runs.cjs"
           )
           OUR_FILES+=($(git ls-files 'custom/**'))
+          OUR_FILES+=($(git ls-files '.github/workflows/**'))
 
-          for f in "${OUR_FILES[@]}"; do
-            [ -e "$f" ] && git update-index --skip-worktree "$f" 2>/dev/null || true
-          done
-
-          if ! git merge --no-edit upstream/main; then
-            echo "::error::Upstream merge conflict. 自用文件已尽量保护，剩余冲突需人工处理。"
-            git diff --name-only --diff-filter=U
-            git merge --abort
-            exit 1
+          git merge --no-edit upstream/main || true
+          CONFLICTS=$(git diff --name-only --diff-filter=U)
+          if [ -n "$CONFLICTS" ]; then
+            echo "Conflict files (keeping our local versions):"
+            echo "$CONFLICTS"
+            echo "$CONFLICTS" | while IFS= read -r f; do
+              [ -n "$f" ] && git checkout --ours -- "$f" && git add -- "$f"
+            done
+            git commit --no-edit -m "chore: merge upstream, keep local customizations on conflict"
           fi
 
-          for f in "${OUR_FILES[@]}"; do
-            [ -e "$f" ] && git update-index --no-skip-worktree "$f" 2>/dev/null || true
-          done
+          # workflow 全部恢复为合并前的本地版本：既保住自有实现，又避免 push 时
+          # 因 GitHub App / GITHUB_TOKEN 缺少 workflow 权限而被拒绝。
+          git checkout "$BASE_BEFORE_MERGE" -- .github/workflows/
+          git add -A .github/workflows/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: keep local workflows after upstream sync"
+          fi
 
-          if ! git push origin HEAD:main; then
-            echo "::error::Push failed. 检查并发写入、分支保护与 UPSTREAM_SYNC_TOKEN。"
+          if ! git push --retry 3 origin HEAD:main; then
+            echo "::error::Push failed. 检查并发写入、分支保护；若推送仍涉及 workflow 改动，需配置有 workflow 权限的 UPSTREAM_SYNC_TOKEN。"
             exit 1
           fi
 
